@@ -1,0 +1,10 @@
+{
+  "description": "Enhance your writing with ChatAssist, a chat app that offers real-time prompt suggestions and rewrites tailored to your needs, ensuring clarity and effectiveness.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
