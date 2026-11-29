@@ -509,6 +509,10 @@ function Chat({ mode }: { mode: Mode }) {
   const [feedback, setFeedback] = useState(false)
   const editRef = useRef<HTMLDivElement>(null)
   const suggestionTimerRef = useRef<number | null>(null)
+  // Automatic mode: becomes true after the user stops typing for a short pause
+  const [autoHint, setAutoHint] = useState(false)
+  // Set when the app itself changes the text (Accept/Edit) so it is not re-analysed
+  const skipAutoRef = useRef(false)
 
   useEffect(() => {
     setSuggestion("idle")
@@ -522,38 +526,120 @@ function Chat({ mode }: { mode: Mode }) {
     }
   }, [])
 
+// Calls the local model and returns the cleaned rewrite + explanation.
+// Returns null if the output is empty. Throws if the request itself fails.
+const requestSuggestion = async (trimmedText: string, signal?: AbortSignal) => {
+    const response = await fetch("http://localhost:11434/api/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal,
+      body: JSON.stringify({
+        model: "llama3.2:1b",
+        // FIX 1 & 2: Instructed format delimiter for dynamic explanations
+        prompt: `Rewrite this prompt to be more detailed, adding context, audience, and format. Do not include any conversational filler. Output exactly in this format: [Rewritten Prompt] ||| [Short 3 to 5 word explanation of what you added]. Original prompt: "${trimmedText}"`,
+        stream: false,
+        options: {
+          temperature: 0.1 // Drastically reduces variability and preamble hallucination
+        }
+      })
+    });
+
+    const data = await response.json();
+    let rawOutput = data.response;
+
+    // FIX 2: Post-Processing / Output Cleaning
+    // Strips out AI preambles (e.g., "Here is the rewritten prompt:\n") and wrapping quotes
+    rawOutput = rawOutput.replace(/^(here is|here's|sure|rewritten prompt).*?:?\n*/gi, "").trim();
+    rawOutput = rawOutput.replace(/^["']|["']$/g, "").trim();
+
+    // FIX 1: Dynamic Explanation Parsing
+    // Splits the model's output at the delimiter to separate the rewrite from the label
+    let finalRewrite = rawOutput;
+    let dynamicExplanation = "added detail and context"; // Fallback label
+
+    if (rawOutput.includes("|||")) {
+      // Ignore empty parts: the model sometimes writes "||| <rewrite>" or
+      // "[ ] ||| <rewrite>", which left the rewrite blank and made Accept
+      // paste an empty string.
+      const parts = rawOutput
+        .split("|||")
+        .map((p: string) => p.replace(/^\[|\]$/g, "").trim())
+        .filter((p: string) => p.length > 0);
+
+      if (parts.length >= 2) {
+        finalRewrite = parts[0];
+        dynamicExplanation = parts[1].toLowerCase();
+      } else if (parts.length === 1) {
+        finalRewrite = parts[0];
+      }
+    }
+
+    // Safety net: never return an empty rewrite
+    if (!finalRewrite.trim()) return null;
+
+    return { rewrite: finalRewrite, explanation: dynamicExplanation };
+};
+
 const generate = async () => {
   const trimmedText = text.trim();
   if (!trimmedText) return;
 
-  // Trigger your existing UI loading animation
+  // FIX 3 & 4: True Edge States (Removed hardcoded dummy strings)
+  // Real "Too Short" logic
+  if (trimmedText.length < 10) {
+    setSuggestion("short");
+    return;
+  }
+  // Real "Already Clear" logic: if the user types a very detailed prompt (> 150 chars), skip AI
+  if (trimmedText.length > 150) {
+    setSuggestion("clear");
+    return;
+  }
+
   setOriginal(text);
-  setExplanation("added context, audience, and format");
   setSuggestion("loading");
 
   try {
-    const response = await fetch("http://localhost:11434/api/generate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: "llama3.2:1b",
-        prompt: `Rewrite this prompt to be more detailed, adding context, audience, and format. Output ONLY the rewritten prompt, nothing else. Original prompt: "${trimmedText}"`,
-        stream: false
-      })
-    });
-    
-    const data = await response.json();
-    
-    // Populate the suggestion card with the AI's response and show it
-    setRewrite(data.response);
+    const result = await requestSuggestion(trimmedText);
+
+    if (!result) {
+      setSuggestion("service");
+      return;
+    }
+
+    setRewrite(result.rewrite);
+    setExplanation(result.explanation);
     setSuggestion("ready");
-    
+
   } catch (error) {
     console.error("Ollama connection failed:", error);
-    // This automatically triggers your existing red "Service Unavailable" card
+    // FIX 3: True Fallback
+    // Only triggers if Ollama crashes, the port is blocked, or the model is unloaded
     setSuggestion("service");
   }
 };
+
+  // AUTOMATIC MODE: when the user stops typing for 2 seconds, show a
+  // "Suggestion available" hint. The model is NOT called until the user clicks
+  // the hint, so there is no waiting while typing. Typing again hides the hint
+  // and restarts the 2-second timer.
+  useEffect(() => {
+    setAutoHint(false)
+    if (mode !== "automatic") return
+    if (skipAutoRef.current) {
+      skipAutoRef.current = false
+      return
+    }
+    if (!text.trim()) return
+
+    const timer = window.setTimeout(() => setAutoHint(true), 2000) // pause length
+    return () => window.clearTimeout(timer)
+  }, [text, mode])
+
+  const openAutoHint = () => {
+    setAutoHint(false)
+    generate() // same path as the Improve button: loading, then the panel
+  }
 
   const retry = () => {
     if (suggestionTimerRef.current)
@@ -603,12 +689,17 @@ const generate = async () => {
   }
 
   const accept = () => {
-    setText(rewrite)
+    // Paste the suggestion into the message box; never overwrite it with nothing
+    if (rewrite.trim()) {
+      if (rewrite !== text) skipAutoRef.current = true
+      setText(rewrite)
+    }
     setSuggestion("idle")
     setDraftStatus(null)
   }
 
   const edit = () => {
+    if (rewrite !== text) skipAutoRef.current = true
     setText(rewrite)
     setSuggestion("idle")
     setDraftStatus("editing")
@@ -630,11 +721,21 @@ const generate = async () => {
       <div
         className={`composer-area ${messages.length ? "with-messages" : ""}`}
       >
-        {mode === "automatic" && text.trim() && (
-          <div className="automatic-tooltip">
+        {mode === "automatic" && autoHint && suggestion === "idle" && (
+          <button
+            className="automatic-tooltip"
+            onClick={openAutoHint}
+            style={{
+              cursor: "pointer",
+              pointerEvents: "auto",
+              userSelect: "none",
+              zIndex: 5,
+            }}
+            type="button"
+          >
             <Icon src={icons.sparkleSmall} size={16} />
             <span>Suggestion available</span>
-          </div>
+          </button>
         )}
         <SuggestionCard
           onAccept={accept}
