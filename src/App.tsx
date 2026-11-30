@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { Fragment, useEffect, useRef, useState } from "react"
 
 type Mode = "off" | "request" | "automatic"
 type SuggestionState = "idle" | "loading" | "ready" | "clear" | "short" | "service"
@@ -18,12 +18,6 @@ const icons = {
   pencil: `${A}/5ad4f.svg`,
   check: `${A}/d7c67.svg`,
 }
-
-const history = [
-  "Planning a study week",
-  "Photosynthesis explained",
-  "Ideas for a group project",
-]
 
 const websiteOriginal = "make a website for me"
 const websiteRewrite =
@@ -56,6 +50,45 @@ const websiteRewriteReply = `<!DOCTYPE html>
   <!-- Contact form -->
 </body>
 </html>`
+
+const SYSTEM_PROMPT = `You rewrite rough user prompts into clear, well-structured prompts for an AI assistant.
+Every rewritten prompt must state, in this order:
+1. The task: what the assistant should do.
+2. The audience: who the answer is for.
+3. The context or scope: what to focus on or include.
+4. The output format and length: how the answer should be organized.
+Write it as 2 to 3 short sentences. Keep the user's original intent and first-person wording (keep "my" as "my", never change it to "your"). Do not answer the prompt. Do not add commentary or preamble.
+You only rewrite. Always rewrite, even if the topic is sensitive or personal. Never refuse, apologize, give advice, or offer templates.
+Reply with exactly one line in this format:
+<rewritten prompt> ||| <3 to 5 word explanation of what you added>`
+
+// Few-shot examples, sent as earlier chat turns so the model copies the structure and format
+const FEW_SHOT = [
+  { role: "user", content: "explain photosynthesis" },
+  {
+    role: "assistant",
+    content:
+      "Explain photosynthesis to a first-year university biology student. Cover the light-dependent and light-independent reactions and where each takes place. Present it as numbered steps, followed by one everyday analogy, in under 250 words. ||| added audience, scope, format",
+  },
+  { role: "user", content: "plan a trip" },
+  {
+    role: "assistant",
+    content:
+      "Plan a 3-day weekend trip to the mountains for two adults on a mid-range budget. Focus on outdoor activities, relaxing downtime, and local restaurants. Present it as a day-by-day itinerary with morning, afternoon, and evening sections. ||| added duration, budget, structure",
+  },
+  { role: "user", content: "write an email to my boss" },
+  {
+    role: "assistant",
+    content:
+      "Write a professional email to my manager requesting a day off next Friday. Mention that my work is covered and offer to be reachable for urgent matters. Keep it under 120 words with a clear subject line and a polite closing. ||| added purpose, details, length",
+  },
+  { role: "user", content: "write a eulogy for my brother" },
+  {
+    role: "assistant",
+    content:
+      "Write a heartfelt eulogy for my brother, to be read aloud by me at his funeral. Focus on his personality, shared memories, and what he meant to the people who loved him. Use a warm, personal tone in 3 to 4 short paragraphs of about 300 words. ||| added audience, tone, structure",
+  },
+]
 
 const taskSuggestions = [
   {
@@ -91,12 +124,70 @@ function makeRewrite(prompt: string) {
   return `Create a clear, well-structured response to this request: "${prompt}". Write for a general audience, use a concise tone, and include practical examples.`
 }
 
-function makeReply(prompt: string) {
-  const normalizedPrompt = prompt.trim().toLowerCase()
-  if (normalizedPrompt === websiteOriginal) return websiteOriginalReply
-  if (normalizedPrompt === websiteRewrite.toLowerCase())
-    return websiteRewriteReply
-  return "Here’s a clear starting point: climate change is driven primarily by greenhouse gas emissions from energy, transport, industry, and land use. Its effects include rising temperatures, more extreme weather, ecosystem disruption, and growing risks to health and livelihoods. A strong response combines rapid emissions reduction with practical adaptation."
+// ---------------------------------------------------------------------------
+// MAIN CHAT MODEL (LLM): answers the user's questions like a normal chat model.
+// This is separate from the small model (SLM) above, which only improves prompts.
+// Change CHAT_MODEL to any model you have pulled in Ollama (ollama pull <name>).
+// ---------------------------------------------------------------------------
+const OLLAMA_URL = "http://localhost:11434"
+const CHAT_MODEL = "llama3.2:3b"
+const MAX_HISTORY_TURNS = 6 // earlier exchanges sent as context (0 = every question is answered on its own)
+const CHAT_SYSTEM_PROMPT = `You are ChatAssist, a helpful, friendly assistant.
+Answer the user's questions clearly and accurately.
+Keep answers concise unless the user asks for detail.
+If you are not sure about something, say so instead of guessing.`
+
+// Streams the reply token by token. Rejects if Ollama is unreachable or errors.
+async function streamChatReply(
+  history: { prompt: string; reply?: string }[],
+  prompt: string,
+  onToken: (token: string) => void,
+  signal?: AbortSignal,
+) {
+  const answered = history.filter((item) => item.reply)
+  // Note: slice(-0) returns everything, so 0 must be handled explicitly
+  const recent = MAX_HISTORY_TURNS > 0 ? answered.slice(-MAX_HISTORY_TURNS) : []
+  const past = recent
+    .flatMap((item) => [
+      { role: "user", content: item.prompt },
+      { role: "assistant", content: item.reply as string },
+    ])
+
+  const response = await fetch(`${OLLAMA_URL}/api/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal,
+    body: JSON.stringify({
+      model: CHAT_MODEL,
+      stream: true,
+      messages: [
+        { role: "system", content: CHAT_SYSTEM_PROMPT },
+        ...past,
+        { role: "user", content: prompt },
+      ],
+    }),
+  })
+  if (!response.ok || !response.body)
+    throw new Error(`Ollama returned ${response.status}`)
+
+  // Ollama streams one JSON object per line
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ""
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split("\n")
+    buffer = lines.pop() ?? ""
+    for (const line of lines) {
+      if (!line.trim()) continue
+      const chunk = JSON.parse(line)
+      if (chunk.error) throw new Error(chunk.error)
+      const token: string | undefined = chunk.message?.content
+      if (token) onToken(token)
+    }
+  }
 }
 
 function Icon({
@@ -111,12 +202,52 @@ function Icon({
   return <img alt={alt} height={size} src={src} width={size} />
 }
 
+type ChatMessage = { prompt: string; reply?: string }
+type ChatSession = { id: string; messages: ChatMessage[] }
+
+const STORAGE_KEY = "chatassist.chats.v1"
+const MAX_SAVED_CHATS = 30
+const MAX_SIDEBAR_CHATS = 8
+
+const newSession = (): ChatSession => ({
+  id:
+    globalThis.crypto?.randomUUID?.() ??
+    `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+  messages: [],
+})
+
+const chatTitle = (session: ChatSession) => {
+  const first = session.messages[0]?.prompt.trim() ?? ""
+  if (!first) return "New chat"
+  return first.length > 34 ? `${first.slice(0, 34)}…` : first
+}
+
+// Saved chats live in this browser only (localStorage); nothing is sent anywhere
+function loadChats(): ChatSession[] {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "[]")
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(
+      (chat: ChatSession) =>
+        chat && typeof chat.id === "string" && Array.isArray(chat.messages),
+    )
+  } catch {
+    return []
+  }
+}
+
 function Sidebar({
+  chats,
+  activeId,
   settingsOpen,
+  onSelect,
   onNewChat,
   onSettings,
 }: {
+  chats: ChatSession[]
+  activeId: string
   settingsOpen: boolean
+  onSelect: (id: string) => void
   onNewChat: () => void
   onSettings: () => void
 }) {
@@ -132,12 +263,24 @@ function Sidebar({
       </button>
       <div className="history">
         <p>Recent chats</p>
-        {history.map((item) => (
-          <button key={item} onClick={onNewChat}>
-            <Icon src={icons.message} size={16} />
-            <span>{item}</span>
-          </button>
-        ))}
+        {chats.length === 0 && (
+          <p className="history-empty">Your chats will appear here.</p>
+        )}
+        {chats.map((chat) => {
+          const current = chat.id === activeId && !settingsOpen
+          return (
+            <button
+              aria-current={current ? "page" : undefined}
+              className={current ? "active" : undefined}
+              key={chat.id}
+              onClick={() => onSelect(chat.id)}
+              title={chat.messages[0]?.prompt}
+            >
+              <Icon src={icons.message} size={16} />
+              <span>{chatTitle(chat)}</span>
+            </button>
+          )
+        })}
       </div>
       <button
         aria-current={settingsOpen ? "page" : undefined}
@@ -153,11 +296,13 @@ function Sidebar({
 
 function Header({
   mode,
+  title,
   settingsOpen,
   onBack,
   onToggleMode,
 }: {
   mode: Mode
+  title: string
   settingsOpen: boolean
   onBack: () => void
   onToggleMode: () => void
@@ -170,7 +315,7 @@ function Header({
           <span aria-hidden="true">←</span> Back
         </button>
       ) : (
-        <span>New chat</span>
+        <span>{title}</span>
       )}
       <div className="topbar-right">
         {!settingsOpen && (
@@ -426,17 +571,85 @@ function SuggestionCard({
   )
 }
 
+// Small markdown renderer for chat replies: paragraphs, lists, **bold**, `code`, ``` blocks.
+function renderInline(text: string, keyPrefix: string) {
+  return text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g).map((part, i) => {
+    const key = `${keyPrefix}-${i}`
+    if (part.length > 2 && part.startsWith("`") && part.endsWith("`"))
+      return <code key={key}>{part.slice(1, -1)}</code>
+    if (part.length > 4 && part.startsWith("**") && part.endsWith("**"))
+      return <strong key={key}>{part.slice(2, -2)}</strong>
+    return part
+  })
+}
+
+function Markdown({ text }: { text: string }) {
+  // Even-numbered segments are prose, odd-numbered ones are fenced code
+  const segments = text.split(/```[^\n]*\n?/)
+  return (
+    <>
+      {segments.map((segment, s) => {
+        if (s % 2 === 1)
+          return (
+            <pre key={s}>
+              <code>{segment.replace(/\n$/, "")}</code>
+            </pre>
+          )
+        return segment
+          .split(/\n{2,}/)
+          .filter((block) => block.trim())
+          .map((block, b) => {
+            const key = `${s}-${b}`
+            const lines = block.split("\n")
+            if (lines.every((line) => /^\s*[*-]\s+/.test(line)))
+              return (
+                <ul key={key}>
+                  {lines.map((line, i) => (
+                    <li key={i}>{renderInline(line.replace(/^\s*[*-]\s+/, ""), `${key}-${i}`)}</li>
+                  ))}
+                </ul>
+              )
+            if (lines.every((line) => /^\s*\d+[.)]\s+/.test(line)))
+              return (
+                <ol key={key}>
+                  {lines.map((line, i) => (
+                    <li key={i}>{renderInline(line.replace(/^\s*\d+[.)]\s+/, ""), `${key}-${i}`)}</li>
+                  ))}
+                </ol>
+              )
+            const heading = block.match(/^#{1,4}\s+(.*)$/)
+            if (heading)
+              return (
+                <p key={key}>
+                  <strong>{renderInline(heading[1], key)}</strong>
+                </p>
+              )
+            return <p key={key}>{renderInline(block, key)}</p>
+          })
+      })}
+    </>
+  )
+}
+
 function Conversation({
   feedback,
   messages,
   typing,
+  generating,
   onRate,
 }: {
   feedback: boolean
   messages: { prompt: string; reply?: string }[]
   typing: boolean
+  generating: boolean
   onRate: () => void
 }) {
+  const endRef = useRef<HTMLDivElement>(null)
+  // Keep the newest text in view while a reply streams in
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ block: "end" })
+  }, [messages, typing])
+
   if (!messages.length) {
     return (
       <div className="empty-state">
@@ -448,51 +661,68 @@ function Conversation({
       </div>
     )
   }
-  const item = messages[messages.length - 1]
+  const last = messages.length - 1
   return (
     <div aria-live="polite" className="conversation">
-      <div className="user-message">{item.prompt}</div>
-      {typing && (
-        <div className="ai-message typing" aria-label="ChatAssist is typing">
-          <span />
-          <span />
-          <span />
-        </div>
-      )}
-      {item.reply && (
-        <>
-          <div
-            className={`ai-message ${
-              item.reply.startsWith("<!DOCTYPE") ? "code-reply" : ""
-            }`}
-          >
-            {item.reply}
-          </div>
-          <div className="rating">
-            {feedback ? (
-              <span>Thanks for your feedback.</span>
-            ) : (
-              <>
-                <span>How useful was this response?</span>
-                {[1, 2, 3, 4, 5].map((value) => (
-                  <button
-                    aria-label={`Rate ${value} out of 5`}
-                    key={value}
-                    onClick={onRate}
-                  >
-                    {value}
-                  </button>
-                ))}
-              </>
-            )}
-          </div>
-        </>
-      )}
+      {messages.map((item, index) => (
+        <Fragment key={index}>
+          <div className="user-message">{item.prompt}</div>
+          {index === last && typing && (
+            <div className="ai-message typing" aria-label="ChatAssist is typing">
+              <span />
+              <span />
+              <span />
+            </div>
+          )}
+          {item.reply && (
+            <div
+              className={`ai-message ${
+                item.reply.startsWith("<!DOCTYPE") ? "code-reply" : "markdown"
+              }`}
+            >
+              {item.reply.startsWith("<!DOCTYPE") ? (
+                item.reply
+              ) : (
+                <Markdown text={item.reply} />
+              )}
+            </div>
+          )}
+          {index === last && item.reply && !generating && (
+            <div className="rating">
+              {feedback ? (
+                <span>Thanks for your feedback.</span>
+              ) : (
+                <>
+                  <span>How useful was this response?</span>
+                  {[1, 2, 3, 4, 5].map((value) => (
+                    <button
+                      aria-label={`Rate ${value} out of 5`}
+                      key={value}
+                      onClick={onRate}
+                    >
+                      {value}
+                    </button>
+                  ))}
+                </>
+              )}
+            </div>
+          )}
+        </Fragment>
+      ))}
+      <div ref={endRef} />
     </div>
   )
 }
 
-function Chat({ mode }: { mode: Mode }) {
+function Chat({
+  mode,
+  messages,
+  setMessages,
+}: {
+  mode: Mode
+  messages: ChatMessage[]
+  setMessages: (update: (current: ChatMessage[]) => ChatMessage[]) => void
+}) {
   const [text, setText] = useState("")
   const [original, setOriginal] = useState("")
   const [rewrite, setRewrite] = useState("")
@@ -502,12 +732,11 @@ function Chat({ mode }: { mode: Mode }) {
   const [suggestion, setSuggestion] = useState<SuggestionState>("idle")
   const [draftStatus, setDraftStatus] =
     useState<"accepted" | "editing" | "ignored" | null>(null)
-  const [messages, setMessages] = useState<{ prompt: string; reply?: string }[]>(
-    [],
-  )
   const [typing, setTyping] = useState(false)
+  const [generating, setGenerating] = useState(false)
+  const abortRef = useRef<AbortController | null>(null)
   const [feedback, setFeedback] = useState(false)
-  const editRef = useRef<HTMLDivElement>(null)
+  const editRef = useRef<HTMLTextAreaElement>(null)
   const suggestionTimerRef = useRef<number | null>(null)
   // Automatic mode: becomes true after the user stops typing for a short pause
   const [autoHint, setAutoHint] = useState(false)
@@ -519,6 +748,9 @@ function Chat({ mode }: { mode: Mode }) {
     setDraftStatus(null)
   }, [mode])
 
+  // Cancel any in-flight chat request when the chat is closed or reset
+  useEffect(() => () => abortRef.current?.abort(), [])
+
   useEffect(() => {
     return () => {
       if (suggestionTimerRef.current)
@@ -529,27 +761,31 @@ function Chat({ mode }: { mode: Mode }) {
 // Calls the local model and returns the cleaned rewrite + explanation.
 // Returns null if the output is empty. Throws if the request itself fails.
 const requestSuggestion = async (trimmedText: string, signal?: AbortSignal) => {
-    const response = await fetch("http://localhost:11434/api/generate", {
+    const response = await fetch("http://localhost:11434/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal,
       body: JSON.stringify({
         model: "llama3.2:1b",
-        // FIX 1 & 2: Instructed format delimiter for dynamic explanations
-        prompt: `Rewrite this prompt to be more detailed, adding context, audience, and format. Do not include any conversational filler. Output exactly in this format: [Rewritten Prompt] ||| [Short 3 to 5 word explanation of what you added]. Original prompt: "${trimmedText}"`,
         stream: false,
-        options: {
-          temperature: 0.1 // Drastically reduces variability and preamble hallucination
-        }
-      })
-    });
+        messages: [
+          { role: "system", content: SYSTEM_PROMPT },
+          ...FEW_SHOT,
+          { role: "user", content: trimmedText },
+        ],
+        options: { temperature: 0.1, num_predict: 160 },
+      }),
+    })
 
-    const data = await response.json();
-    let rawOutput = data.response;
+    if (!response.ok) throw new Error(`Ollama returned ${response.status}`)
+
+    const data = await response.json()
+    let rawOutput: string = data.message?.content ?? ""
+    console.log("RAW MODEL OUTPUT:", rawOutput)
 
     // FIX 2: Post-Processing / Output Cleaning
     // Strips out AI preambles (e.g., "Here is the rewritten prompt:\n") and wrapping quotes
-    rawOutput = rawOutput.replace(/^(here is|here's|sure|rewritten prompt).*?:?\n*/gi, "").trim();
+    rawOutput = rawOutput.replace(/^(here is|here's|sure|rewritten prompt)[^\n]*\n+/i, "").trim();
     rawOutput = rawOutput.replace(/^["']|["']$/g, "").trim();
 
     // FIX 1: Dynamic Explanation Parsing
@@ -574,8 +810,15 @@ const requestSuggestion = async (trimmedText: string, signal?: AbortSignal) => {
       }
     }
 
-    // Safety net: never return an empty rewrite
-    if (!finalRewrite.trim()) return null;
+    // Safety net: reject empty output, answers, and refusals
+    const looksLikeRefusal =
+      /^(i can't|i cannot|i can not|i'm sorry|i am sorry|sorry|i'm unable|i am unable|as an ai|unfortunately)/i.test(
+        finalRewrite.trim(),
+      );
+    const tooLong = finalRewrite.length > 500;
+    const noDelimiterAndLong = !rawOutput.includes("|||") && finalRewrite.length > 300;
+    if (!finalRewrite.trim() || looksLikeRefusal || tooLong || noDelimiterAndLong)
+      return null;
 
     return { rewrite: finalRewrite, explanation: dynamicExplanation };
 };
@@ -642,13 +885,7 @@ const generate = async () => {
   }
 
   const retry = () => {
-    if (suggestionTimerRef.current)
-      window.clearTimeout(suggestionTimerRef.current)
-    setSuggestion("loading")
-    suggestionTimerRef.current = window.setTimeout(
-      () => setSuggestion("service"),
-      1200,
-    )
+    generate()
   }
 
   const updateText = (value: string) => {
@@ -659,26 +896,50 @@ const generate = async () => {
     setSuggestion("idle")
   }
 
-  const send = () => {
+  const send = async () => {
     const prompt = text.trim()
-    if (!prompt) return
+    if (!prompt || generating) return
+    const history = messages // earlier exchanges, sent to the model as context
     setMessages((current) => [...current, { prompt }])
     setText("")
     setSuggestion("idle")
     setDraftStatus(null)
     setTyping(true)
+    setGenerating(true)
     setFeedback(false)
-    window.setTimeout(() => {
-      setTyping(false)
+
+    const controller = new AbortController()
+    abortRef.current = controller
+    let reply = ""
+    const showReply = (value: string) =>
       setMessages((current) => {
         const next = [...current]
-        next[next.length - 1] = {
-          ...next[next.length - 1],
-          reply: makeReply(prompt),
-        }
+        next[next.length - 1] = { ...next[next.length - 1], reply: value }
         return next
       })
-    }, 1200)
+
+    try {
+      await streamChatReply(
+        history,
+        prompt,
+        (token) => {
+          reply += token
+          setTyping(false)
+          showReply(reply)
+        },
+        controller.signal,
+      )
+      if (!reply.trim())
+        showReply("The model returned an empty response. Please try again.")
+    } catch (error) {
+      if (controller.signal.aborted) return
+      console.error("Chat model request failed:", error)
+      const note = `Couldn’t get a reply from the chat model (${CHAT_MODEL}). Make sure Ollama is running and the model is installed: ollama pull ${CHAT_MODEL}`
+      showReply(reply ? `${reply}\n\n[${note}]` : note)
+    } finally {
+      setTyping(false)
+      setGenerating(false)
+    }
   }
 
   const handleKey = (event: React.KeyboardEvent) => {
@@ -703,7 +964,12 @@ const generate = async () => {
     setText(rewrite)
     setSuggestion("idle")
     setDraftStatus("editing")
-    window.setTimeout(() => editRef.current?.focus(), 0)
+    window.setTimeout(() => {
+      const field = editRef.current
+      if (!field) return
+      field.focus()
+      field.setSelectionRange(field.value.length, field.value.length) // caret at the end
+    }, 0)
   }
 
   const dismissSuggestion = () => {
@@ -717,6 +983,7 @@ const generate = async () => {
         messages={messages}
         onRate={() => setFeedback(true)}
         typing={typing}
+        generating={generating}
       />
       <div
         className={`composer-area ${messages.length ? "with-messages" : ""}`}
@@ -784,31 +1051,18 @@ const generate = async () => {
         <div
           className={`composer ${draftStatus === "editing" ? "editing" : ""}`}
         >
-          {draftStatus === "editing" ? (
-            <div
-              aria-label="Message ChatAssist"
-              className="editable-prompt"
-              contentEditable
-              onInput={(event) =>
-                setText(event.currentTarget.textContent || "")
-              }
-              onKeyDown={handleKey}
-              ref={editRef}
-              role="textbox"
-              suppressContentEditableWarning
-            >
-              {text}
-            </div>
-          ) : (
-            <textarea
-              aria-label="Message ChatAssist"
-              onChange={(event) => updateText(event.target.value)}
-              onKeyDown={handleKey}
-              placeholder="Write a message to start a conversation."
-              rows={2}
-              value={text}
-            />
-          )}
+          {/* One textarea for both normal and edit mode, so typing never remounts it
+              and the caret stays where the user is typing */}
+          <textarea
+            aria-label="Message ChatAssist"
+            className={draftStatus === "editing" ? "editable-prompt" : undefined}
+            onChange={(event) => updateText(event.target.value)}
+            onKeyDown={handleKey}
+            placeholder="Write a message to start a conversation."
+            ref={editRef}
+            rows={2}
+            value={text}
+          />
           <div className="composer-actions">
             {mode === "request" && (
               <button
@@ -845,17 +1099,54 @@ const generate = async () => {
 export default function App() {
   const [mode, setMode] = useState<Mode>("request")
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [chatKey, setChatKey] = useState(0)
+  // Start on a fresh empty chat, with the saved chats listed in the sidebar
+  const [initialChats] = useState(() => [newSession(), ...loadChats()])
+  const [chats, setChats] = useState<ChatSession[]>(initialChats)
+  const [activeId, setActiveId] = useState(initialChats[0].id)
+  const active = chats.find((chat) => chat.id === activeId) ?? chats[0]
+  const saved = chats.filter((chat) => chat.messages.length > 0)
+
+  useEffect(() => {
+    try {
+      const toSave = chats.filter((chat) => chat.messages.length > 0)
+      window.localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify(toSave.slice(0, MAX_SAVED_CHATS)),
+      )
+    } catch {
+      // Storage full or blocked: chats still work, they just won't be remembered
+    }
+  }, [chats])
+
+  const updateMessages =
+    (id: string) => (update: (current: ChatMessage[]) => ChatMessage[]) =>
+      setChats((all) =>
+        all.map((chat) =>
+          chat.id === id ? { ...chat, messages: update(chat.messages) } : chat,
+        ),
+      )
 
   const newChat = () => {
     setSettingsOpen(false)
-    setChatKey((key) => key + 1)
+    if (active.messages.length === 0) return // already on an empty chat
+    const fresh = newSession()
+    setChats((all) => [fresh, ...all.filter((chat) => chat.messages.length > 0)])
+    setActiveId(fresh.id)
+  }
+
+  const selectChat = (id: string) => {
+    setSettingsOpen(false)
+    setActiveId(id)
+    setChats((all) => all.filter((chat) => chat.messages.length > 0 || chat.id === id))
   }
 
   return (
     <div className="app-shell">
       <Sidebar
+        activeId={active.id}
+        chats={saved.slice(0, MAX_SIDEBAR_CHATS)}
         onNewChat={newChat}
+        onSelect={selectChat}
         onSettings={() => setSettingsOpen(true)}
         settingsOpen={settingsOpen}
       />
@@ -869,12 +1160,18 @@ export default function App() {
             )
           }
           settingsOpen={settingsOpen}
+          title={chatTitle(active)}
         />
-        {settingsOpen ? (
-          <Settings mode={mode} onMode={setMode} />
-        ) : (
-          <Chat key={chatKey} mode={mode} />
-        )}
+        {/* Stay mounted (just hidden) while Settings is open, so nothing is lost */}
+        <div style={{ display: settingsOpen ? "none" : "contents" }}>
+          <Chat
+            key={active.id}
+            messages={active.messages}
+            mode={mode}
+            setMessages={updateMessages(active.id)}
+          />
+        </div>
+        {settingsOpen && <Settings mode={mode} onMode={setMode} />}
       </section>
     </div>
   )
