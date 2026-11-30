@@ -19,62 +19,30 @@ const icons = {
   check: `${A}/d7c67.svg`,
 }
 
-const websiteOriginal = "make a website for me"
-const websiteRewrite =
-  "Build a simple one-page portfolio website for a university student studying graphic design. Use HTML and CSS, with a clean minimal style and a white background. Include an About section, three project cards with images and short descriptions, and a contact form. Make it mobile-friendly and add comments in the code so I can edit it."
-const websiteOriginalReply = `Sure! I’d be happy to help you create a website. Here are some general steps:
-
-Choose a domain name and hosting provider
-Pick a platform such as WordPress, Wix or Squarespace
-Select a template and customize it
-Add pages like Home, About and Contact
-Publish your site
-
-What kind of website would you like to build? Let me know and I can give more specific advice!.`
-const websiteRewriteReply = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>My Design Portfolio</title>
-  <style>
-    /* Basic page styling: change the font and colors here */
-    body { font-family: Arial, sans-serif; margin: 0; background: #fff; color: #222; }
-    .projects { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 20px; }
-    /* ...full styles for About, project cards and contact form... */
-  </style>
-</head>
-<body>
-  <!-- About section: replace with your own text -->
-  <!-- Project cards: swap in your own images and descriptions -->
-  <!-- Contact form -->
-</body>
-</html>`
-
 const SYSTEM_PROMPT = `You rewrite rough user prompts into clear, well-structured prompts for an AI assistant.
 Every rewritten prompt must state, in this order:
 1. The task: what the assistant should do.
 2. The audience: who the answer is for.
 3. The context or scope: what to focus on or include.
 4. The output format and length: how the answer should be organized.
-Write it as 2 to 3 short sentences. Keep the user's original intent and first-person wording (keep "my" as "my", never change it to "your"). Do not answer the prompt. Do not add commentary or preamble.
+Write it as 2 to 3 short sentences. Do not invent a specific audience, difficulty level, location, budget or technical angle that the user did not mention. If the user gave no audience, write for a general audience. Keep the user's original intent and first-person wording (keep "my" as "my", never change it to "your"). Do not answer the prompt. Do not add commentary or preamble.
 You only rewrite. Always rewrite, even if the topic is sensitive or personal. Never refuse, apologize, give advice, or offer templates.
 Reply with exactly one line in this format:
 <rewritten prompt> ||| <3 to 5 word explanation of what you added>`
 
 // Few-shot examples, sent as earlier chat turns so the model copies the structure and format
 const FEW_SHOT = [
-  { role: "user", content: "explain photosynthesis" },
+  { role: "user", content: "explain how airplanes fly" },
   {
     role: "assistant",
     content:
-      "Explain photosynthesis to a first-year university biology student. Cover the light-dependent and light-independent reactions and where each takes place. Present it as numbered steps, followed by one everyday analogy, in under 250 words. ||| added audience, scope, format",
+      "Explain how airplanes stay in the air, for a general audience. Cover lift, thrust, drag and gravity and how they interact during takeoff and cruising. Present it as short numbered steps followed by one everyday analogy, in under 200 words. ||| added audience, scope, format",
   },
-  { role: "user", content: "plan a trip" },
+  { role: "user", content: "plan a birthday party" },
   {
     role: "assistant",
     content:
-      "Plan a 3-day weekend trip to the mountains for two adults on a mid-range budget. Focus on outdoor activities, relaxing downtime, and local restaurants. Present it as a day-by-day itinerary with morning, afternoon, and evening sections. ||| added duration, budget, structure",
+      "Plan a birthday party for a friend, for a small group of guests. Cover the venue, food, decorations and a simple activity schedule. Present it as a checklist with a short timeline for the day. ||| added scope, structure, timeline",
   },
   { role: "user", content: "write an email to my boss" },
   {
@@ -89,40 +57,6 @@ const FEW_SHOT = [
       "Write a heartfelt eulogy for my brother, to be read aloud by me at his funeral. Focus on his personality, shared memories, and what he meant to the people who loved him. Use a warm, personal tone in 3 to 4 short paragraphs of about 300 words. ||| added audience, tone, structure",
   },
 ]
-
-const taskSuggestions = [
-  {
-    keywords: ["supply", "risk"],
-    rewrite:
-      "Explain supply chain risk for an undergraduate business student preparing an assignment. Give a short structured overview with two or three real-world examples.",
-    explanation: "added audience, added purpose, specified format",
-  },
-  {
-    keywords: ["photosynthesis", "reading"],
-    rewrite:
-      "Explain the process of photosynthesis for a university biology student. Break down the light-dependent and light-independent reactions into clear, numbered steps.",
-    explanation: "added audience, added structure",
-  },
-  {
-    keywords: ["trip", "plan"],
-    rewrite:
-      "Plan a 3-day weekend trip to the mountains for two adults. Include a balanced itinerary with outdoor activities, relaxing downtime, and restaurant recommendations.",
-    explanation: "added constraints, added details",
-  },
-]
-
-function getTaskSuggestion(prompt: string) {
-  const normalizedPrompt = prompt.toLowerCase()
-  return taskSuggestions.find(({ keywords }) =>
-    keywords.some((keyword) => normalizedPrompt.includes(keyword)),
-  )
-}
-
-function makeRewrite(prompt: string) {
-  const taskSuggestion = getTaskSuggestion(prompt)
-  if (taskSuggestion) return taskSuggestion.rewrite
-  return `Create a clear, well-structured response to this request: "${prompt}". Write for a general audience, use a concise tone, and include practical examples.`
-}
 
 // ---------------------------------------------------------------------------
 // MAIN CHAT MODEL (LLM): answers the user's questions like a normal chat model.
